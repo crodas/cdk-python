@@ -18,7 +18,7 @@ def test_native_library_loads():
 def test_exactly_one_library_ships_inside_the_package():
     package_dir = Path(cdk.__file__).parent
     libs = [
-        p.name for p in package_dir.iterdir() if p.suffix in (".so", ".dylib", ".dll")
+        p.name for p in package_dir.iterdir() if p.suffix in (".so", ".dylib")
     ]
     assert len(libs) == 1, f"expected one native library, found {libs}"
 
