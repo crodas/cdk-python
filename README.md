@@ -43,7 +43,8 @@ Each release carries a `checksums.sha256` asset to verify the download against.
 - Supported platforms:
   - Linux (x86_64, ARM64) — `manylinux_2_28`, so glibc 2.28 or newer
   - macOS — Apple Silicon on 11 or newer, Intel on 10.12 or newer
-  - Windows (x86_64)
+
+Windows wheels are not built for now.
 
 One wheel covers every supported Python version: the native library is loaded
 through `ctypes` rather than the CPython ABI, so every wheel is tagged
@@ -269,9 +270,13 @@ is the source of truth; this repository receives them on each release.
 
 ### Building from Source
 
+This repository carries release artifacts only, so there is no Rust crate here to
+build. Every build runs from a monorepo checkout.
+
 Requirements:
 
-- Rust 1.85.0 or higher
+- Rust 1.85.0 or higher. Unlike Dart, Go and Kotlin, this binding builds with
+  plain `cargo`, so Nix is optional
 - Python 3.10 or higher
 - just (command runner)
 
@@ -291,9 +296,16 @@ just test-python
 beside it, and produces a wheel in `dist/`. The generated module and the library
 are build artifacts and are not checked in.
 
-This repository can also build on its own, which is what the release workflow
-does: `rust/` is a standalone crate depending on a published `cdk-ffi`, so
-`cargo build --release` inside it needs no monorepo checkout.
+If you would rather have the toolchain pinned for you, the `ffi` dev shell
+supplies Rust, Python and the `build` and `wheel` packages:
+
+```bash
+nix develop .#ffi --command just test-python
+```
+
+The release builds the same crate the same way, differing only in the profile:
+`cargo build --locked --profile release-ffi -p cdk-ffi-python` against the root
+`Cargo.lock`, once per target platform.
 
 Note that `uniffi` names the library it loads after the `cdk-ffi` namespace
 rather than the wrapper crate, so the built `libcdk_ffi_python.*` is renamed to
@@ -332,17 +344,89 @@ CDK_PYTHON_TEST_MINT_URL=https://testnut.cashudevkit.org \
 
 See [`examples/README.md`](examples/README.md) for what each one covers.
 
+### Publishing
+
+Releases are driven from the cdk monorepo by the **FFI - Python Bindings**
+workflow (`.github/workflows/python-publish.yml`). It builds the wheels from the
+monorepo while syncing this tree onto a `release/<tag>` branch of the downstream
+repository, then commits the artifacts and pushes that branch, uploads to PyPI,
+creates the GitHub release, and finally squash-merges the branch and deletes it.
+The upload comes before the release on purpose, matching the Kotlin workflow: if
+it fails, no release is cut and the branch stays in place so the run can be
+retried.
+
+The `publish_target` input decides where the wheels go: `none` builds and
+attaches them without touching a registry, `test-pypi` uploads to TestPyPI,
+`pypi` uploads to PyPI, and `auto` resolves from the release tag: `pypi` for a
+stable tag and for a versioned pre-release, `none` for a nightly. An alpha,
+beta or rc tag becomes a PEP 440 pre-release (`0.17.0rc1`), which pip installs
+only when asked with `--pre`, so it reaches the people testing it without
+moving the default version. `just ffi-release-all`, `just ffi-release-python`
+and a manual dispatch with `auto` all land on the same target for the same tag.
+The nightly workflow leaves it at `none`.
+
+The tag decides the GitHub release marking too. A stable tag becomes a full
+release on `cdk-python`; an alpha, beta, rc or nightly tag is marked as a
+pre-release, so GitHub never shows it as Latest. The `prerelease` input only
+forces the mark on, it cannot clear one the tag earned.
+
+The following secrets and variables must be configured in the **CDK monorepo**
+repository settings (Settings → Secrets and variables → Actions).
+
+#### Secrets
+
+| Name | Purpose |
+|---|---|
+| `FFI_DEPLOY_KEY` | Personal access token (PAT) with `repo` scope on the FFI target repos. Used to clone, push, and create releases. Shared across all FFI publish workflows. |
+| `PYPI_TOKEN` | PyPI API token authorized to publish the `cdk-python` project. Required when `publish_target` is `pypi`. |
+| `TEST_PYPI_TOKEN` | The same for TestPyPI, a separate account with its own tokens. Required when `publish_target` is `test-pypi`. |
+
+#### How to create the PAT
+
+1. Go to **GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens**.
+2. Create a token scoped to the FFI target repositories with **Contents** (read/write) and **Metadata** (read) permissions.
+3. Add it as a repository secret named `FFI_DEPLOY_KEY` in the monorepo.
+
+`FFI_DEPLOY_KEY` is used both as a git credential and as `GH_TOKEN`, so it needs
+enough scope to push the `release/<tag>` branch, squash-merge it into the
+default branch and delete it, and to run `gh release create`, which creates the
+tag and uploads the wheels and `checksums.sha256` as assets.
+
+#### How to create the registry tokens
+
+pypi.org and test.pypi.org are separate accounts with separate token stores, so
+a token issued on one is rejected by the other.
+
+1. On [pypi.org](https://pypi.org), go to **Account settings → API tokens** and add a token scoped to the `cdk-python` project.
+2. Add it as a repository secret named `PYPI_TOKEN` in the monorepo.
+3. Repeat on [test.pypi.org](https://test.pypi.org) and add that token as `TEST_PYPI_TOKEN`.
+
+The upload authenticates with these API tokens rather than trusted publishing.
+The workflow grants no `id-token: write`, so there is no OIDC publisher to
+configure on either registry.
+
+The token the selected target needs is required. The workflow checks it while
+resolving the version, before a release branch is pushed or a wheel is built,
+and fails the run when it is missing: finishing would tag a `cdk-python`
+release, merge it and delete the retry branch for a version the registry never
+received. A release without a registry upload is `publish_target` `none`.
+
+#### Variables
+
+| Name | Purpose | Example |
+|---|---|---|
+| `CDK_PYTHON_REPO` | Owner/repo of the target Python package repository. | `cashubtc/cdk-python` |
+
+Set this under **Settings → Secrets and variables → Actions → Variables**.
+
 ## Project Structure
 
 ```
 cdk-python/
-├── rust/                   # cdk-ffi-python, the crate this repo compiles
 ├── src/
 │   └── cdk/                # Python package (generated bindings + native lib)
-├── wheels/                 # Prebuilt wheels for every supported platform
 ├── tests/                  # pytest suite
 ├── examples/               # Runnable examples
-├── build.sh                # Build a wheel for the host platform
 ├── pyproject.toml          # Package configuration
 ├── setup.py                # Platform wheel configuration
 ├── pytest.ini              # Test configuration
@@ -356,16 +440,9 @@ This tree is generated from `bindings/python/` in the cdk monorepo on every
 release and replaces the repository contents wholesale, so edits made here are
 overwritten. Report issues and send patches against the monorepo.
 
-`rust/` depends on a published `cdk-ffi` rather than on a path inside the
-monorepo, so this repository builds on its own:
-
-```bash
-./build.sh
-```
-
-That compiles the crate, regenerates `src/cdk/cdk_ffi.py`, and writes a wheel to
-`dist/`. Point `rust/Cargo.toml` at a different `cdk-ffi` version first if you
-want to build against one; the bindings are regenerated to match.
+There is no `rust/` here and nothing in this repository is buildable. Install
+from PyPI or from the release assets; to change anything, build from the
+monorepo as described above.
 
 ## Documentation
 

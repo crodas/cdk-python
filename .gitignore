@@ -12,9 +12,7 @@ dist/
 src/cdk/*.so
 src/cdk/*.dylib
 src/cdk/*.dll
-rust/target/
 
-# Produced by the release workflow and by build.sh inside the repo checkout
+# Produced by `just binding-python`.
 generated-bindings/
-wheelhouse/
 .build-venv/
